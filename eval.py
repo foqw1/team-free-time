@@ -16,6 +16,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from llm import LLM, Usage, model_name
+from relay import ClaudeRelay, relay_model
 from scheduler import ClassItem, Constraints, Timetable, find_common_slots, to_min
 from tools import AgentState, prepare_image, run_tool
 
@@ -36,12 +37,12 @@ def matched(truth: list[ClassItem], got: list[ClassItem]) -> int:
     return hits
 
 
-def evaluate(path: Path, effort: str, stop: list[str]) -> dict:
+def evaluate(path: Path, effort: str, stop: list[str], provider: type[LLM] = LLM) -> dict:
     """앱과 같은 추출 → 검증 → 필요하면 재추출 1회를 이미지 1장에 적용한다."""
     answer = json.loads(path.with_suffix(".json").read_text(encoding="utf-8"))
     truth = [ClassItem(**c) for c in answer["classes"]]
     usage = Usage()
-    state = AgentState(llm=LLM(usage, effort, patience=3600), images={"x": prepare_image(path.read_bytes())}, owners={"x": path.stem})
+    state = AgentState(llm=provider(usage, effort, patience=3600), images={"x": prepare_image(path.read_bytes())}, owners={"x": path.stem})
     state.llm.down = stop[0] if stop else ""  # 하루 한도에 걸렸으면 남은 이미지는 요청하지 않는다
     began = time.monotonic()
     for _ in range(2):
@@ -98,18 +99,20 @@ def main() -> None:
     parser.add_argument("--label", default="base")
     parser.add_argument("--limit", type=int, default=0, help="앞에서부터 이 수만큼만 평가")
     parser.add_argument("--effort", default="low", choices=["low", "medium", "high"])
+    parser.add_argument("--provider", default="gemini", choices=["gemini", "claude-code"], help="claude-code는 이 PC의 로그인을 쓴다")
     args = parser.parse_args()
+    provider, model = (ClaudeRelay, relay_model) if args.provider == "claude-code" else (LLM, model_name)
     load_dotenv(ROOT / ".env")
 
     paths = sorted((ROOT / "data" / "golden").glob("g*.png"))[: args.limit or None]
     began, stop = time.monotonic(), []
     with ThreadPoolExecutor(max_workers=6) as pool:
-        rows = list(pool.map(lambda p: evaluate(p, args.effort, stop), paths))
+        rows = list(pool.map(lambda p: evaluate(p, args.effort, stop, provider), paths))
     total = {k: sum(r[k] for r in rows) for k in ("truth", "found", "hits", "input_tokens", "output_tokens", "requests")}
     exact, teams, cells = team_scores(rows)
     n = len(rows)
     summary = {
-        "date": datetime.now().strftime("%Y-%m-%d %H:%M"), "label": args.label, "model": model_name(),
+        "date": datetime.now().strftime("%Y-%m-%d %H:%M"), "label": args.label, "model": model(),
         "effort": args.effort, "images": n, "failed": sum(bool(r["error"]) for r in rows),
         "precision": round(total["hits"] / max(total["found"], 1), 4), "recall": round(total["hits"] / max(total["truth"], 1), 4),
         "teams_exact": f"{exact}/{teams}", "cells_equal": round(cells, 4),

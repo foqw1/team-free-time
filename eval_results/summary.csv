@@ -1,0 +1,3 @@
+﻿date,label,model,effort,images,failed,precision,recall,teams_exact,cells_equal,sec_per_image,tokens_in,tokens_out,requests
+2026-12-23 11:46,relay_sonnet,claude-sonnet-5-6,low,24,0,1.0,1.0,6/6,1.0,5.7,2993,555,24
+2026-12-23 11:47,relay_haiku,claude-haiku-5-5,low,24,0,0.9209,0.9014,2/6,0.9639,9.5,3015,1726,24

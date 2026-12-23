@@ -1,15 +1,42 @@
 [theme]
-base = "light"
-primaryColor = "#1b64be"
+# 색과 글꼴은 여기에서만 정한다. app.py의 CSS도 이 값을 읽어 쓴다. 라이트·다크는 사용자의 시스템 설정을 따른다.
+font = "Pretendard Variable:https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css, sans-serif"
+baseRadius = "14px"
+headingFontWeights = [800, 700, 700]
+showWidgetBorder = false
+
+[theme.light]
+primaryColor = "#1d6bf0"
 backgroundColor = "#ffffff"
-secondaryBackgroundColor = "#f3f6fa"
-textColor = "#1c2430"
+secondaryBackgroundColor = "#f3f5f8"
+textColor = "#1a2029"
+borderColor = "#e1e6ed"
+grayTextColor = "#535e6d"
+blueBackgroundColor = "#e7f0ff"
+blueTextColor = "#1454c4"
+orangeBackgroundColor = "#ffedd5"
+orangeTextColor = "#9a3412"
+chartSequentialColors = ["#f0f5fd", "#dce9fd", "#c1d8fc", "#a0c3fa", "#7aabf7", "#5190f4", "#2f78f0", "#1a60d6", "#134aa8", "#0d357b"]
+
+[theme.dark]
+primaryColor = "#5b9bff"
+backgroundColor = "#11141a"
+secondaryBackgroundColor = "#1c212b"
+textColor = "#eef1f6"
+borderColor = "#303846"
+grayTextColor = "#a3adbb"
+blueBackgroundColor = "#1b3154"
+blueTextColor = "#a9caff"
+orangeBackgroundColor = "#43200c"
+orangeTextColor = "#fdba74"
+chartSequentialColors = ["#1a202b", "#1c2a40", "#1e3658", "#214473", "#265491", "#2d67b3", "#387cd4", "#5093ee", "#77adf9", "#a6cbff"]
 
 [server]
 maxUploadSize = 5
 
 [client]
 showErrorDetails = "none"
+toolbarMode = "viewer"
 
 [browser]
 gatherUsageStats = false

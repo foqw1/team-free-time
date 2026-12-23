@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 import llm
+import relay  # noqa: F401  테스트가 llm.LLM을 가짜로 바꾸기 전에 불러 둔다
 
 
 class Clock:
@@ -25,6 +26,6 @@ def clock(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(llm, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=clock.sleep))
     monkeypatch.setattr(llm, "PACE", llm.Pace())
-    for name in ("GEMINI_MAX_PER_MINUTE", "GEMINI_MAX_PARALLEL"):
+    for name in ("GEMINI_MAX_PER_MINUTE", "GEMINI_MAX_PARALLEL", "CLAUDE_RELAY", "CLAUDE_RELAY_MODEL"):
         monkeypatch.delenv(name, raising=False)
     return clock

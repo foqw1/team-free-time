@@ -8,6 +8,8 @@ import os
 import threading
 import time
 from contextlib import nullcontext
+from html import escape
+from itertools import groupby
 from pathlib import Path
 
 import pandas as pd
@@ -21,7 +23,8 @@ from agent import run_agent
 from calendar_api import create_calendar_event, next_times
 from components import copy_box, paste_listener
 from llm import LLM, PACE, Usage
-from scheduler import DAYS, WEEKDAYS, ClassItem, Constraints, Timetable, recommend, to_text
+from relay import ClaudeRelay, is_local, relay_ready
+from scheduler import DAYS, STEP, WEEKDAYS, ClassItem, Constraints, Timetable, recommend, to_min, to_text
 from tools import (CONDITION_WARNING, LOW_CONFIDENCE, MAX_IMAGE_MB, MAX_IMAGES, READ_FAILED, AgentState, class_problem, clear_rules, draft_message,
                    parse_constraints, prepare_image)
 
@@ -29,23 +32,66 @@ from tools import (CONDITION_WARNING, LOW_CONFIDENCE, MAX_IMAGE_MB, MAX_IMAGES, 
 SESSION_PER_MINUTE = 20
 SERVER_PER_MINUTE = 80
 SERVER_PER_DAY = 1000
-BLUES = ["#cce3fd", "#9dc8f7", "#6aabf1", "#338ced", "#2370cd", "#1757ac", "#0e3d7e"]
 DEMO = Path(__file__).parent / "data" / "demo"
 
 load_dotenv()
-st.set_page_config(page_title="팀플 빈 시간 찾기", page_icon="🗓️", layout="centered")
-st.markdown("""<style>
-.block-container { padding-top: 2.5rem; max-width: 860px; }
-h1 { font-size: 2rem !important; word-break: keep-all; }
-.badge { display: inline-block; padding: .45rem .9rem; border-radius: 99px; background: #e8f1fc; color: #0e3d7e; font-weight: 700; }
-.badge s { color: #5b6675; font-weight: 500; }
-[data-testid="stFileUploaderDropzone"] { min-height: 170px; flex-direction: column; justify-content: center; align-items: center;
-  gap: .75rem; border: 2px dashed #9dc8f7; text-align: center; }
+st.set_page_config(page_title="팀플 빈 시간 찾기", page_icon=":material/event_available:", layout="centered")
+
+
+def tone(name: str) -> str:
+    """config.toml의 테마 색. 지금 화면이 라이트인지 다크인지는 브라우저가 고른다."""
+    return f"light-dark({st.get_option(f'theme.light.{name}')}, {st.get_option(f'theme.dark.{name}')})"
+
+
+st.markdown(f"""<style>
+.stApp {{ --main: {tone("primaryColor")}; --page: {tone("backgroundColor")}; --soft: {tone("secondaryBackgroundColor")}; --line: {tone("borderColor")};
+  --muted: {tone("grayTextColor")}; --tint: {tone("blueBackgroundColor")}; --ink: {tone("blueTextColor")};
+  --warn-bg: {tone("orangeBackgroundColor")}; --warn: {tone("orangeTextColor")}; }}
+""" + """
+.block-container { padding-top: 3rem; max-width: 760px; }
+.icon { font-family: "Material Symbols Rounded"; font-weight: 400; font-style: normal; line-height: 1; text-transform: none; white-space: nowrap; }
+.hero { word-break: keep-all; }
+.hero .name { color: var(--main); font-weight: 700; }
+.hero h1 { margin: .35rem 0 1rem; padding: 0; font-size: 2.35rem; font-weight: 800; line-height: 1.32; letter-spacing: -.02em; }
+.hero h1 em { color: var(--main); font-style: normal; }
+.hero .less { display: flex; flex-wrap: wrap; align-items: baseline; color: var(--muted); }
+.hero .less b { color: var(--main); font-size: 1.35rem; font-weight: 800; }
+.stButton button { min-height: 52px; border: 0; background: var(--soft); transition: background-color .15s ease; }
+.stButton button:hover { background: var(--tint); color: var(--ink); }
+.stButton button p { font-weight: 700; }
+[data-testid="stCaptionContainer"] { opacity: 1; }
+[data-testid="stCaptionContainer"] p { color: var(--muted); }
+[data-testid="stMultiSelect"] [data-tag], [data-testid="stMultiSelect"] [data-tag] * { color: var(--page) !important; }
+[data-testid="stFileUploaderDropzone"] { min-height: 190px; flex-direction: column; justify-content: center; align-items: center;
+  gap: .75rem; border: 1.5px dashed var(--main); border-radius: 20px; background: var(--tint); text-align: center; }
+[data-testid="stFileUploaderDropzone"] button { min-height: 52px; padding: 0 1.6rem; border: 0; background: var(--main); color: var(--page); }
+[data-testid="stFileUploaderDropzone"] button:hover { background: var(--main); color: var(--page); filter: brightness(.93); }
 [data-testid="stFileUploaderDropzone"] button p { font-size: 0; }
-[data-testid="stFileUploaderDropzone"] button p::after { content: "캡처 고르기"; font-size: 1rem; }
-[data-testid="stFileUploaderDropzoneInstructions"] { flex: 0 0 auto; margin: 0; }
-.when { font-size: 1.35rem; font-weight: 800; line-height: 1.35; }
-.sub { color: #5b6675; font-size: .88rem; word-break: keep-all; }
+[data-testid="stFileUploaderDropzone"] button p::after { content: "캡처 고르기"; font-size: 1.05rem; font-weight: 700; }
+[data-testid="stFileUploaderDropzoneInstructions"] { display: none; }
+.cards, .steps { display: grid; gap: .75rem; list-style: none; margin: 0 !important; padding: 0 !important; word-break: keep-all; }
+.cards { grid-template-columns: 1fr 1fr; }
+.cards li { margin: 0 !important; padding: 1.25rem 1.35rem; border-radius: 20px; background: var(--soft); }
+.cards li:first-child { grid-column: 1 / -1; padding: 1.7rem 1.8rem; background: var(--main); color: var(--page); }
+.cards li:nth-child(2):last-child { grid-column: 1 / -1; }
+.rank { color: var(--muted); font-size: .92rem; font-weight: 600; }
+.when { margin: .15rem 0 .8rem; font-size: 1.3rem; font-weight: 800; line-height: 1.35; letter-spacing: -.01em; }
+.cards li:first-child .when { font-size: 2.3rem; line-height: 1.25; }
+.cards li:first-child :is(.rank, .sub) { color: inherit; }
+.chip { display: inline-block; padding: .25rem .7rem; border-radius: 99px; font-size: .9rem; font-weight: 700; background: var(--tint); color: var(--ink); }
+.chip.out { background: var(--warn-bg); color: var(--warn); }
+.cards li:first-child .chip:not(.out) { background: var(--page); color: var(--main); }
+.sub { margin-top: .6rem; color: var(--muted); font-size: .9rem; }
+.legend { display: flex; flex-wrap: wrap; gap: .3rem 1.1rem; color: var(--muted); font-size: .9rem; }
+.legend i { display: inline-block; width: .95rem; height: .95rem; margin-right: .4rem; border-radius: 4px; vertical-align: -.12rem; }
+.steps { grid-template-columns: repeat(3, 1fr); padding-top: 1rem !important; text-align: center; }
+.steps li { margin: 0 !important; font-weight: 700; }
+.steps .icon { display: grid; place-items: center; width: 64px; height: 64px; margin: 0 auto .6rem; border-radius: 99px; background: var(--soft); color: var(--main); font-size: 1.8rem; }
+.steps small { display: block; color: var(--muted); font-weight: 400; font-size: .88rem; }
+@media (max-width: 640px) {
+  .block-container { padding-top: 3.5rem; } .hero h1 { font-size: 1.75rem; } .cards li { padding: 1.1rem; } .when { font-size: 1.15rem; }
+  .cards li:first-child { padding: 1.4rem; } .cards li:first-child .when { font-size: 1.85rem; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>""", unsafe_allow_html=True)
 
 
@@ -70,6 +116,15 @@ memory = st.session_state
 for key, value in {"state": None, "known": {}, "names": {}, "signature": None, "used": [], "requests": {}, "version": 0,
                    "demo": False, "seconds": 0.0, "usage": Usage(), "skipped": [], "parsed": {}}.items():
     memory.setdefault(key, value)
+
+
+# 개인 로그인으로 다른 사람의 요청을 처리하지 않도록, 이 PC에서 연 화면에서만 Claude Code를 쓴다
+RELAY = relay_ready() and is_local(st.context.headers.get("Host"), st.context.ip_address)
+PROVIDER = "Claude Code" if RELAY else "Gemini"
+
+
+def new_llm(**options) -> LLM:
+    return (ClaudeRelay if RELAY else LLM)(memory.usage, **options)
 
 
 @st.cache_resource
@@ -123,8 +178,8 @@ def apply_condition(text: str, defaults: Constraints) -> None:
     memory.parsed = {"key": key, "warning": ""}
     try:
         new = text.strip() and text.strip() not in memory.requests and not clear_rules(text) and not memory.demo
-        llm = LLM(memory.usage, patience=65) if new and allowed(1) else None
-        with st.spinner("조건을 해석하는 중… 무료 등급의 분당 한도에 걸리면 1분쯤 기다려요.") if llm else nullcontext():
+        llm = new_llm(patience=65) if new and allowed(1) else None
+        with st.spinner("조건을 해석하는 중…" + ("" if RELAY else " 무료 등급의 분당 한도에 걸리면 1분쯤 기다려요.")) if llm else nullcontext():
             state.constraints = parse_constraints(text, defaults, llm, memory.requests)
     except ValueError:
         state.constraints = defaults
@@ -134,13 +189,13 @@ def apply_condition(text: str, defaults: Constraints) -> None:
 
 def start(images: dict[str, bytes], known: dict[str, Timetable], text: str, defaults: Constraints, demo: bool) -> None:
     memory.usage, memory.demo = Usage(), demo
-    llm = None if demo else LLM(memory.usage)
+    llm = None if demo else new_llm()
     began, running = time.monotonic(), []
-    with st.status("🤖 에이전트가 일하는 중…", expanded=True) as box:
+    with st.status("에이전트가 일하는 중…", expanded=True) as box:
         if demo:
-            st.write("📂 저장된 인식 결과를 불러왔어요.")
-        elif len(images) > len(known) and (wait := PACE.expected_wait(len(images) - len(known) + 2)) > 5:  # 루프 요청 2회
-            st.write(f"⏳ 무료 등급의 분당 한도에 맞춰 나눠 읽어요. 읽는 시간 말고도 {wait:.0f}초쯤 더 기다려요.")
+            st.write(":material/folder_open: 저장된 인식 결과를 불러왔어요.")
+        elif not RELAY and len(images) > len(known) and (wait := PACE.expected_wait(len(images) - len(known) + 2)) > 5:  # 루프 요청 2회
+            st.write(f":material/hourglass_top: 무료 등급의 분당 한도에 맞춰 나눠 읽어요. 읽는 시간 말고도 {wait:.0f}초쯤 더 기다려요.")
         try:
             state = run_agent(images, text, llm=llm, owners=name_people(images), defaults=defaults, known=known,
                               notify=st.write, requests=memory.requests, on_start=running.append)
@@ -149,7 +204,7 @@ def start(images: dict[str, bytes], known: dict[str, Timetable], text: str, defa
                 if key not in running[0].rejected and key not in running[0].problems:
                     memory.known[key] = table
         memory.seconds = time.monotonic() - began
-        done = "✅ 완료" if state.message else "⚠️ 추천 시간을 만들지 못했어요"
+        done = "완료" if state.message else "추천 시간을 만들지 못했어요"
         box.update(label=f"{done} · {memory.seconds:.1f}초", state="complete" if state.message else "error", expanded=False)
     memory.state = state
     memory.version += 1
@@ -189,7 +244,7 @@ def usage_box() -> None:
     with st.sidebar:
         st.divider()
         st.subheader("이번 실행")
-        st.write(f"Gemini 요청: {usage.requests}회")
+        st.write(f"{PROVIDER} 요청: {usage.requests}회")
         st.write(f"토큰: 입력 {usage.input_tokens:,} / 출력 {usage.output_tokens:,}")
 
 
@@ -198,14 +253,14 @@ def show_cards(state: AgentState) -> None:
     st.subheader("추천 시간 TOP 3")
     if state.note:
         st.info(state.note)
-    for number, (column, slot) in enumerate(zip(st.columns(3), state.top), 1):
-        with column, st.container(border=True):
-            who = f"⚠️ {', '.join(slot['missing'])} 불가" if slot["missing"] else "✅ 전원 가능"
-            st.caption(f"{number}순위")
-            st.html(f'<div class="when">{slot["day"]}요일<br>{slot["start"]}~{slot["end"]}</div>')
-            st.write(f"{who} ({slot['available']}/{slot['people']}명)")
-            if (slot["range_start"], slot["range_end"]) != (slot["start"], slot["end"]):
-                st.caption(f"{slot['range_start']}~{slot['range_end']} 안에서 옮겨도 돼요")
+    cards = []
+    for number, slot in enumerate(state.top, 1):
+        who = f"{', '.join(slot['missing'])} 불가" if slot["missing"] else "전원 가능"  # 이름은 사용자가 적으므로 escape한다
+        moved = (slot["range_start"], slot["range_end"]) != (slot["start"], slot["end"])
+        cards.append(f'<li><div class="rank">{number}순위</div><div class="when">{slot["day"]}요일<br>{slot["start"]}~{slot["end"]}</div>'
+                     f'<span class="chip{" out" if slot["missing"] else ""}">{escape(who)} ({slot["available"]}/{slot["people"]}명)</span>'
+                     + (f'<div class="sub">{slot["range_start"]}~{slot["range_end"]} 안에서 옮겨도 돼요</div>' if moved else "") + "</li>")
+    st.html(f'<ol class="cards">{"".join(cards)}</ol>')
 
 
 def show_calendar(state: AgentState) -> None:
@@ -215,9 +270,9 @@ def show_calendar(state: AgentState) -> None:
     st.caption("버튼을 누르면 내 Google 캘린더에 '팀플 회의'가 바로 만들어져요.")
     for number, (column, slot) in enumerate(zip(st.columns(3), state.top)):
         begin, _ = next_times(slot)
-        label = f"📅 {begin.month}/{begin.day}({slot['day']}) {slot['start']}~{slot['end']} 등록"
+        label = f"{begin.month}/{begin.day}({slot['day']}) {slot['start']}~{slot['end']} 등록"
         done = f"event-{begin.isoformat()}-{slot['end']}"
-        if column.button(label, key=f"cal{number}", disabled=done in memory):
+        if column.button(label, icon=":material/event:", key=f"cal{number}", disabled=done in memory):
             try:
                 link = create_calendar_event(st.user.tokens["access"], slot)
             except KeyError:
@@ -231,26 +286,63 @@ def show_calendar(state: AgentState) -> None:
 
 
 def show_heatmap(state: AgentState) -> None:
+    """모두 되는 시간과 추천이 먼저 보이는 주간 표. 이어진 같은 칸은 한 블록으로 묶어 글자를 하나만 적는다."""
     st.subheader("요일별 가능 인원")
-    slots, people = state.slots, len(state.people())
+    slots, owners = state.slots, [t.owner for t in state.people()]
     if slots is None or slots.empty:
         return
+    people = len(owners)
+    mode = st.context.theme.type or "light"
+    color = {name: st.get_option(f"theme.{mode}.{name}") for name in (
+        "primaryColor", "backgroundColor", "textColor", "orangeBackgroundColor", "orangeTextColor", "chartSequentialColors")}
+    pale, best, page = color["chartSequentialColors"][:3], color["chartSequentialColors"][9], color["backgroundColor"]
+    shades = [pale[round(2 * n / max(people - 1, 1))] for n in range(people)] + [color["primaryColor"]]
+
     table = slots.pivot(index="start", columns="day", values="available")
     table = table[[d for d in DAYS if d in table.columns]]
-    owners = [t.owner for t in state.people()]
-    names = slots.assign(names=slots["unavailable"].map(lambda out: ", ".join(owners[i] for i in out) or "없음")).pivot(
-        index="start", columns="day", values="names")[table.columns]
-    rows = [to_text(m) for m in table.index]
-    figure = px.imshow(table.to_numpy(), x=list(table.columns), y=rows, zmin=0, zmax=people, aspect="auto",
-                       color_continuous_scale=BLUES, labels={"color": "가능 인원"})
-    figure.update_traces(xgap=2, ygap=2, customdata=names.to_numpy(),
-                         hovertemplate=f"%{{x}} %{{y}}부터 30분<br>가능 %{{z}}/{people}명<br>불가: %{{customdata}}<extra></extra>")
-    figure.update_xaxes(side="top", fixedrange=True, title=None)
-    figure.update_yaxes(tickvals=rows[::2], fixedrange=True, title=None)
-    figure.update_layout(height=max(320, 20 * len(rows) + 60), margin=dict(l=0, r=0, t=30, b=0),
-                         coloraxis_colorbar=dict(title="명", tickmode="linear", tick0=0, dtick=1, thickness=12))
+    hover = slots.assign(text=[f"{d} {to_text(m)}~{to_text(m + STEP)}<br>가능 {n}/{people}명<br>불가: {escape(', '.join(owners[i] for i in out)) or '없음'}"
+                               for d, m, n, out in zip(slots["day"], slots["start"], slots["available"], slots["unavailable"])])
+    figure = px.imshow(table.to_numpy(), x=list(range(len(table.columns))), y=[m + STEP / 2 for m in table.index], aspect="auto",
+                       zmin=-.5, zmax=people + .5,
+                       color_continuous_scale=[(edge / (people + 1), shade) for n, shade in enumerate(shades) for edge in (n, n + 1)])
+    figure.update_traces(xgap=4, hovertemplate="%{customdata}<extra></extra>",
+                         customdata=hover.pivot(index="start", columns="day", values="text")[table.columns].to_numpy())
+
+    def block(x: int, begin: int, end: int, text: str, ink: str, fill: str) -> None:
+        figure.add_shape(type="rect", x0=x - .5, x1=x + .5, y0=begin, y1=end, fillcolor=fill, line=dict(color=page, width=4))
+        for hour in range(begin // 60 * 60 + 60, end, 60):
+            figure.add_shape(type="line", x0=x - .5, x1=x + .5, y0=hour, y1=hour, line=dict(color=page, width=1), opacity=.7)
+        figure.add_annotation(x=x, y=(begin + end) / 2, text=text, showarrow=False,
+                              font=dict(color=ink, size=13), bgcolor=fill, borderpad=1)  # 바탕색을 깔아 시간 구분선이 글자를 지나지 않게 한다
+
+    first, last = int(table.index[0]), int(table.index[-1]) + STEP
+    for x, day in enumerate(table.columns):
+        picked = {}
+        for rank, slot in enumerate(state.top, 1):
+            if slot["day"] == day:
+                picked |= dict.fromkeys(range(to_min(slot["start"]), to_min(slot["end"]), STEP), (rank, bool(slot["missing"])))
+        for (count, pick), group in groupby(table.index, key=lambda m: (table.at[m, day], picked.get(m))):
+            starts = list(group)
+            begin, end = int(starts[0]), int(starts[-1]) + STEP
+            if pick:
+                fill, ink = (color["orangeBackgroundColor"], color["orangeTextColor"]) if pick[1] else (best, page)
+                block(x, begin, end, f"<b>{pick[0]}순위</b>", ink, fill)
+            elif count == people:
+                block(x, begin, end, "<b>모두 가능</b>" if len(table.columns) <= 5 else "<b>모두</b>", page, shades[count])
+            else:
+                block(x, begin, end, f"{count}명", color["textColor"], shades[count])
+    hours = range(-(-first // 60) * 60, last + 1, 60)
+    figure.update_xaxes(side="top", fixedrange=True, title=None, showgrid=False, tickvals=list(range(len(table.columns))),
+                        ticktext=[f"<b>{d}</b>" for d in table.columns], tickfont=dict(size=15))
+    figure.update_yaxes(fixedrange=True, title=None, showgrid=False, range=[last, first], tickvals=list(hours),
+                        ticktext=[to_text(m) for m in hours], tickfont=dict(size=12))
+    figure.update_layout(height=max(320, 24 * len(table) + 60), margin=dict(l=0, r=0, t=34, b=8), coloraxis_showscale=False)
+    names = [(best, "추천 시간"), (color["primaryColor"], "모두 가능"), (pale[2], "일부만 가능 (진할수록 많이)")]
+    if any(slot["missing"] for slot in state.top):
+        names.insert(1, (color["orangeBackgroundColor"], "1명 빼고 추천"))
+    st.html('<div class="legend">' + "".join(f'<span><i style="background:{c}"></i>{name}</span>' for c, name in names) + "</div>")
     st.plotly_chart(figure, width="stretch", config={"displayModeBar": False})
-    st.caption(f"진할수록 가능한 사람이 많아요. 가장 진한 칸은 {people}명 모두 가능한 시간이에요.")
+    st.caption("칸에 마우스를 올리거나 누르면 안 되는 사람을 볼 수 있어요.")
 
 
 def ask_unsure(state: AgentState) -> None:
@@ -339,25 +431,35 @@ def show_result() -> None:
     if state.people():
         show_heatmap(state)
     edit_people(state)
-    used = "Gemini" if memory.usage.calls else ("저장된 인식 결과" if memory.demo else "사용 안 함")
+    used = PROVIDER if memory.usage.calls else ("저장된 인식 결과" if memory.demo else "사용 안 함")
     st.caption(f"처리: {used} · {memory.seconds:.1f}초 · 이미지는 저장하지 않아요.")
+
+
+HERO = """<div class="hero"><div class="name">팀플 빈 시간 찾기</div>
+<h1>시간표 캡처만 올리면<br><em>다 같이 되는 시간</em>이 나와요</h1>
+<div class="less"><b>2클릭</b> <span>이면 단톡방에 보낼 문구까지 완성돼요</span></div></div>"""
+STEPS = """<ol class="steps">
+<li><span class="icon" aria-hidden="true">add_photo_alternate</span>캡처 올리기<small>여러 장을 한 번에</small></li>
+<li><span class="icon" aria-hidden="true">event_available</span>빈 시간 계산<small>자동으로 비교</small></li>
+<li><span class="icon" aria-hidden="true">content_copy</span>문구 복사<small>단톡방에 붙여 넣기</small></li></ol>"""
 
 
 # --- 화면 ------------------------------------------------------------------
 def main() -> None:
     defaults = sidebar()
-    st.title("🗓️ 팀플 빈 시간 찾기")
-    st.write("시간표 캡처만 올리면 다 같이 되는 시간과 단톡 문구까지 만들어 드려요.")
-    st.html('<span class="badge"><s>기존 방식 10단계</s> → 지금 2클릭</span>')
+    st.html(HERO)
 
     text = st.text_input("조건 (선택)", placeholder="예: 화요일 빼고 1시간 반 이상", max_chars=200)
-    st.warning("이름·학번을 가린 캡처나 가상 시간표만 올려 주세요. 무료 AI 등급이라 올린 이미지는 Google 제품 개선에 쓰이고 "
-               "사람이 볼 수 있어요.", icon="🔒")
+    if RELAY:
+        st.info("이 PC의 Claude Code 로그인으로 읽어요. 본인이 쓸 때만 켜 주세요. 이름·학번은 가리고 올려 주세요.", icon=":material/lock:")
+    else:
+        st.warning("이름·학번을 가린 캡처나 가상 시간표만 올려 주세요. 무료 AI 등급이라 올린 이미지는 Google 제품 개선에 쓰이고 "
+                   "사람이 볼 수 있어요.", icon=":material/lock:")
     files = st.file_uploader(f"시간표 캡처를 끌어다 놓거나, Ctrl+V로 붙여 넣으세요 (최대 {MAX_IMAGES}장, 장당 {MAX_IMAGE_MB}MB)",
                              type=["png", "jpg", "jpeg", "webp"], accept_multiple_files=True, max_upload_size=MAX_IMAGE_MB)
     paste_listener()
-    st.caption("이미지는 인식을 위해 Google Gemini API로 전송되고, 이 앱에는 저장되지 않아요.")
-    demo = st.button("샘플 시간표로 체험하기", width="stretch") if not files else False
+    st.caption(f"이미지는 인식을 위해 {'Anthropic(Claude Code)' if RELAY else 'Google Gemini API'}로 전송되고, 이 앱에는 저장되지 않아요.")
+    demo = st.button("샘플 시간표로 체험하기", icon=":material/play_circle:", width="stretch") if not files else False
 
     if demo:
         known = {}
@@ -376,6 +478,8 @@ def main() -> None:
     if memory.state:
         apply_condition(text, defaults)
         show_result()
+    elif not files:
+        st.html(STEPS)
     usage_box()
 
 
