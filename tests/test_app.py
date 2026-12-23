@@ -196,6 +196,37 @@ def test_unsure_cell_answer_no_removes_class(reader):
     assert state.top[0]["range_start"] == "09:00"
 
 
+def places(app):
+    """화면에 나온 순서대로 (종류, 글자)."""
+    return [(e.type, next((v for v in (getattr(e, "value", ""), getattr(e, "label", "")) if isinstance(v, str) and v), "")) for e in app.main]
+
+
+def test_unsure_cell_is_asked_before_the_recommendation(reader):
+    reader["confidence"] = 0.5
+    shown = [text for _, text in places(upload(fresh(), 1))]
+    ask, cards = (next(i for i, text in enumerate(shown) if word in text) for word in ("잘 안 보이는 칸", "추천 시간 TOP 3"))
+    assert ask < cards
+
+
+@pytest.mark.parametrize("condition, notice", [("적당히 좋은 때", "조건을 이해하지 못해"), ("월요일만 9시부터 9시 반까지", "조건에 맞는 시간이 없어요")])
+def test_condition_notice_comes_right_after_the_condition(condition, notice):
+    app = run_demo()
+    app.text_input[0].set_value(condition).run()
+    shown = places(app)
+    place = next(i for i, (kind, _) in enumerate(shown) if kind == "text_input")
+    assert shown[place + 1][0] == "warning" and notice in shown[place + 1][1]
+
+
+def test_inputs_fold_only_while_there_is_a_recommendation():
+    app = run_demo()
+    folded = lambda: next(e for e in app.expander if e.label == "캡처·조건 바꾸기").proto.expanded is False
+    assert folded()
+    app.text_input[0].set_value("월요일만 9시부터 9시 반까지").run()
+    assert not app.session_state.state.top and not folded()
+    app.text_input[0].set_value("").run()
+    assert app.session_state.state.top and folded()
+
+
 def test_switching_between_demo_and_upload(reader):
     app = fresh()
     next(b for b in app.button if "샘플" in b.label).click().run()

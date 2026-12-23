@@ -1,9 +1,13 @@
 [theme]
-# 색과 글꼴은 여기에서만 정한다. app.py의 CSS도 이 값을 읽어 쓴다. 라이트·다크는 사용자의 시스템 설정을 따른다.
-font = "Pretendard Variable:https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css, sans-serif"
+# 색과 글꼴, 글자 크기는 여기에서만 정한다. app.py의 CSS도 이 값을 읽어 쓴다. 라이트·다크는 사용자의 시스템 설정을 따른다.
+font = "Pretendard Variable:https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css"  # 주소 뒤에 다른 글꼴을 적으면 주소가 깨진다
 baseRadius = "14px"
 headingFontWeights = [800, 700, 700]
+headingFontSizes = ["2.25rem", "1.75rem", "1.25rem", "1rem", "0.875rem", "0.75rem"]  # 36, 28, 20, 16, 14, 12px. 화면의 모든 글자가 이 6단계를 쓴다
 showWidgetBorder = false
+
+[theme.sidebar]
+headingFontSizes = ["1.25rem", "1.25rem", "1rem"]
 
 [theme.light]
 primaryColor = "#1d6bf0"

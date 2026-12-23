@@ -22,10 +22,10 @@ export default function() {
 
 _COPY_HTML = '<pre></pre><button type="button" aria-live="polite">단톡용 문구 복사</button>'
 _COPY_CSS = """
-pre { margin: 0 0 .75rem; padding: 1.25rem 1.35rem; white-space: pre-wrap; word-break: keep-all; line-height: 1.7;
-  font: 1rem var(--st-font); color: var(--st-text-color); background: var(--st-secondary-background-color); border-radius: 20px; }
+pre { margin: 0 0 .75rem; padding: 1.25rem 1.35rem; white-space: pre-wrap; word-break: keep-all;
+  font: 1rem/1.7 var(--st-font); color: var(--st-text-color); background: var(--st-secondary-background-color); border-radius: 20px; }
 button { width: 100%; min-height: 56px; padding: .9rem; border: 0; transition: filter .15s ease; border-radius: 14px; cursor: pointer;
-  font: 700 1.05rem var(--st-font); color: var(--st-background-color); background: var(--st-primary-color); }
+  font: 700 1rem var(--st-font); color: var(--st-background-color); background: var(--st-primary-color); }
 button:hover { filter: brightness(.93); }
 button:focus-visible { outline: 3px solid var(--st-text-color); outline-offset: 2px; }
 """
