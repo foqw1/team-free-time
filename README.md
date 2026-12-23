@@ -303,8 +303,7 @@ client_kwargs = { scope = "openid email https://www.googleapis.com/auth/calendar
 ├─ tests/               # pytest
 ├─ .streamlit/config.toml
 ├─ .env.example
-├─ pyproject.toml, uv.lock
-└─ 팀플빈시간_빌드프롬프트.md   # 요구사항
+└─ pyproject.toml, uv.lock
 ```
 
 테스트는 API를 부르지 않으므로 키 없이 돌릴 수 있습니다.
