@@ -1,6 +1,6 @@
 [project]
 name = "team-free-time"
-version = "0.1.0"
+version = "0.2.0"
 description = "시간표 캡처로 팀플 공통 빈 시간을 찾는 AI Agent 웹앱"
 requires-python = ">=3.12"
 dependencies = [
