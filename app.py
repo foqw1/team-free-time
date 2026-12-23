@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 from html import escape
 from itertools import groupby
 from pathlib import Path
@@ -22,17 +23,20 @@ from streamlit.errors import StreamlitSecretNotFoundError
 from agent import run_agent
 from calendar_api import create_calendar_event, next_times
 from components import copy_box, paste_listener
-from llm import LLM, PACE, Usage
+from llm import LLM, LLMError, PACE, Usage
 from relay import ClaudeRelay, is_local, relay_ready
-from scheduler import DAYS, STEP, WEEKDAYS, ClassItem, Constraints, Timetable, recommend, to_min, to_text
-from tools import (CONDITION_WARNING, LOW_CONFIDENCE, MAX_IMAGE_MB, MAX_IMAGES, READ_FAILED, AgentState, class_problem, clear_rules, draft_message,
-                   parse_constraints, prepare_image)
+from scheduler import DAYS, STEP, WEEKDAYS, ClassItem, Constraints, Timetable, to_min, to_text
+from tools import (CONDITION_WARNING, LOW_CONFIDENCE, MAX_IMAGE_MB, MAX_IMAGES, READ_FAILED, AgentState, class_problem, clear_rules,
+                   parse_constraints, prepare_image, recalculate)
+from tuner import Replay, Tuning, first, limited, run_turn
 
 # 새로 읽는 이미지(조건 해석은 1장으로 침) 수의 상한. 세션 상한은 새로고침으로 풀리므로 서버 상한이 실제 방어선이다.
 SESSION_PER_MINUTE = 20
 SERVER_PER_MINUTE = 80
 SERVER_PER_DAY = 1000
 DEMO = Path(__file__).parent / "data" / "demo"
+SAVED_TALK = Path(__file__).parent / "data" / "demo_chat.json"  # 실제 대화에서 기록한 도구 호출
+IDEAS = ["저녁 시간은 빼 줘", "2시간 이상 되는 시간으로 찾아줘"]
 
 load_dotenv()
 st.set_page_config(page_title="팀플 빈 시간 찾기", page_icon=":material/event_available:", layout="centered")
@@ -84,6 +88,12 @@ st.markdown(f"""<style>
 .sub { margin-top: .6rem; color: var(--muted); font-size: .9rem; }
 .legend { display: flex; flex-wrap: wrap; gap: .3rem 1.1rem; color: var(--muted); font-size: .9rem; }
 .legend i { display: inline-block; width: .95rem; height: .95rem; margin-right: .4rem; border-radius: 4px; vertical-align: -.12rem; }
+.did { display: flex; align-items: center; gap: .5rem; padding: .12rem 0; color: var(--muted); font-size: .92rem; }
+.did .icon { flex: none; color: var(--main); font-size: 1.15rem; }
+.said { margin: .2rem 0 .45rem; white-space: pre-line; word-break: keep-all; overflow-wrap: anywhere; }
+.chip { max-width: 100%; }
+.tuned { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; }
+.tuned b { margin-right: .3rem; font-size: .95rem; }
 .steps { grid-template-columns: repeat(3, 1fr); padding-top: 1rem !important; text-align: center; }
 .steps li { margin: 0 !important; font-weight: 700; }
 .steps .icon { display: grid; place-items: center; width: 64px; height: 64px; margin: 0 auto .6rem; border-radius: 99px; background: var(--soft); color: var(--main); font-size: 1.8rem; }
@@ -114,13 +124,15 @@ if (Path(__file__).parent / ".streamlit" / "secrets.toml").exists():
 
 memory = st.session_state
 for key, value in {"state": None, "known": {}, "names": {}, "signature": None, "used": [], "requests": {}, "version": 0,
-                   "demo": False, "seconds": 0.0, "usage": Usage(), "skipped": [], "parsed": {}}.items():
+                   "demo": False, "seconds": 0.0, "usage": Usage(), "skipped": [], "parsed": {},
+                   "talk": [], "tuning": Tuning(), "base": Constraints(), "people": ()}.items():
     memory.setdefault(key, value)
 
 
 # 개인 로그인으로 다른 사람의 요청을 처리하지 않도록, 이 PC에서 연 화면에서만 Claude Code를 쓴다
 RELAY = relay_ready() and is_local(st.context.headers.get("Host"), st.context.ip_address)
 PROVIDER = "Claude Code" if RELAY else "Gemini"
+CAN_TALK = RELAY or bool(os.getenv("GEMINI_API_KEY"))
 
 
 def new_llm(**options) -> LLM:
@@ -161,12 +173,17 @@ def name_people(images: dict[str, bytes]) -> dict[str, str]:
 
 
 # --- 계산 ------------------------------------------------------------------
-def recompute() -> None:
-    """이미지를 다시 읽지 않고 추천과 문구만 새로 만든다."""
-    state: AgentState = memory.state
-    people = state.people()
-    state.slots, state.top, state.note = recommend(people, state.constraints) if people else (None, [], "")
-    state.message = draft_message(state.top)
+def use_base(base: Constraints) -> None:
+    """기본 조건을 바꾼다. 대화로 바꾼 조건은 남기되, 방금 화면에서 직접 바꾼 항목은 화면 쪽을 따른다."""
+    state, old = memory.state, memory.base
+    days = (old.include_days, old.exclude_days) == (base.include_days, base.exclude_days)
+    limits = {k: v for k, v in state.tuning.limits.items() if (days if k.endswith("_days") else getattr(old, k) == getattr(base, k))}
+    try:
+        state.constraints = limited(base, limits)
+    except ValueError:
+        state.constraints, limits = base, {}
+    state.tuning.limits, memory.base = limits, base
+    recalculate(state)
 
 
 def apply_condition(text: str, defaults: Constraints) -> None:
@@ -180,15 +197,17 @@ def apply_condition(text: str, defaults: Constraints) -> None:
         new = text.strip() and text.strip() not in memory.requests and not clear_rules(text) and not memory.demo
         llm = new_llm(patience=65) if new and allowed(1) else None
         with st.spinner("조건을 해석하는 중…" + ("" if RELAY else " 무료 등급의 분당 한도에 걸리면 1분쯤 기다려요.")) if llm else nullcontext():
-            state.constraints = parse_constraints(text, defaults, llm, memory.requests)
+            base = parse_constraints(text, defaults, llm, memory.requests)
     except ValueError:
-        state.constraints = defaults
+        base = defaults
         memory.parsed["warning"] = CONDITION_WARNING
-    recompute()
+    use_base(base)
 
 
 def start(images: dict[str, bytes], known: dict[str, Timetable], text: str, defaults: Constraints, demo: bool) -> None:
-    memory.usage, memory.demo = Usage(), demo
+    if demo or memory.demo or not set(images) & set(memory.people):  # 같은 팀에 캡처를 더한 것이면 대화로 바꾼 내용을 이어 간다
+        memory.talk, memory.tuning = [], Tuning()
+    memory.usage, memory.demo, memory.people = Usage(), demo, tuple(images)
     llm = None if demo else new_llm()
     began, running = time.monotonic(), []
     with st.status("에이전트가 일하는 중…", expanded=True) as box:
@@ -207,6 +226,10 @@ def start(images: dict[str, bytes], known: dict[str, Timetable], text: str, defa
         done = "완료" if state.message else "추천 시간을 만들지 못했어요"
         box.update(label=f"{done} · {memory.seconds:.1f}초", state="complete" if state.message else "error", expanded=False)
     memory.state = state
+    state.tuning = memory.tuning = memory.tuning.only(images)
+    if state.constraints:
+        memory.base = state.constraints
+        use_base(state.constraints)
     memory.version += 1
     memory.parsed = {"key": (text, defaults.model_dump_json()), "warning": state.warning}
 
@@ -246,6 +269,7 @@ def usage_box() -> None:
         st.subheader("이번 실행")
         st.write(f"{PROVIDER} 요청: {usage.requests}회")
         st.write(f"토큰: 입력 {usage.input_tokens:,} / 출력 {usage.output_tokens:,}")
+        st.write("예상 비용: " + ("추가 요금 없음 (구독 한도 사용)" if RELAY else "0원 (무료 등급 기준)"))
 
 
 # --- 결과 ------------------------------------------------------------------
@@ -345,6 +369,71 @@ def show_heatmap(state: AgentState) -> None:
     st.caption("칸에 마우스를 올리거나 누르면 안 되는 사람을 볼 수 있어요.")
 
 
+def step_line(icon: str, text: str) -> str:
+    return f'<div class="did"><span class="icon" aria-hidden="true">{icon}</span>{escape(text)}</div>'
+
+
+def show_talk(state: AgentState) -> None:
+    """대화로 조율하기. AI를 쓸 수 없는 곳에서는 샘플에서만 저장된 대화를 보여 준다."""
+    if not state.constraints or not (CAN_TALK or memory.demo):
+        return
+    st.subheader("말로 조율하기", anchor=False)
+    if CAN_TALK:
+        st.caption(f"사정을 말하면 에이전트가 조건을 바꾸고 다시 찾아요. 대화와 이름·수업 이름은 {'Anthropic(Claude Code)' if RELAY else 'Google Gemini API'}로 전송돼요.")
+    else:
+        st.caption("눌러 보세요. AI가 고른 순서는 저장된 대화 예시이고, 빈 시간 계산은 지금 실제로 해요.")
+    for message in memory.talk:
+        with st.chat_message(message["role"], avatar=":material/person:" if message["role"] == "user" else ":material/auto_awesome:"):
+            st.html("".join(step_line(*step) for step in message.get("steps", [])) + f'<p class="said">{escape(message["text"])}</p>'
+                    + (f'<span class="chip">{escape(message["change"])}</span>' if message.get("change") else ""))
+    saved = json.loads(SAVED_TALK.read_text(encoding="utf-8")) if memory.demo else {}
+    ideas = list(saved) if memory.demo else IDEAS
+    asked = None
+    if not memory.talk or not CAN_TALK:
+        for number, idea in enumerate(ideas):
+            if st.button(idea, key=f"idea{number}", icon=":material/chat_bubble:", width="stretch"):
+                asked = idea
+    if CAN_TALK:
+        with st.container():  # 바깥에 두면 화면 아래에 고정되고, 결과가 나올 때 추천 카드 대신 맨 아래로 내려간다
+            asked = st.chat_input("예: 팀원3은 금요일 수업 빠져도 된대", max_chars=300) or asked
+    if asked and asked.strip():
+        talk_once(state, asked.strip(), None if CAN_TALK else saved[asked])
+    if state.tuning:
+        st.html('<div class="tuned"><b>대화로 바꾼 것</b>' + "".join(f'<span class="chip">{escape(t)}</span>' for t in state.tuning.summary(state)) + "</div>")
+        if st.button("처음 추천으로 되돌리기", icon=":material/undo:"):
+            state.tuning = memory.tuning = Tuning()
+            memory.talk = []
+            use_base(memory.base)
+            st.rerun()
+
+
+def talk_once(state: AgentState, text: str, saved: list | None) -> None:
+    """부탁 하나를 처리하고, 끝까지 됐을 때만 결과를 바꾼다."""
+    if saved is None and not allowed(1):
+        st.error("지금은 더 답할 수 없어요. 1분쯤 뒤에 다시 말해 주세요.")
+        return
+    talk = memory.talk
+    if saved is not None:  # 저장된 예시는 처음 추천에서 시작한 대화다
+        talk, state = [], replace(state, tuning=Tuning(), constraints=memory.base)
+        recalculate(state)
+    before = first(state)
+    with st.chat_message("user", avatar=":material/person:"):
+        st.html(f'<p class="said">{escape(text)}</p>')
+    with st.status("에이전트가 조율하는 중…", expanded=True) as box:
+        try:
+            turn = run_turn(state, memory.base, text, new_llm(patience=65) if saved is None else Replay(saved), talk,
+                            lambda *step: st.html(step_line(*step)))
+        except LLMError as error:
+            box.update(label="조율하지 못했어요", state="error")
+            st.error(f"{error}. 추천은 바뀌지 않았어요.")
+            return
+    after = first(turn.state)
+    change = "" if not turn.changed else f"{before} → {after}" if after != before else f"{after} 그대로"
+    memory.talk = [*talk, {"role": "user", "text": text}, {"role": "assistant", "text": turn.reply, "steps": turn.steps, "change": change}]
+    memory.state, memory.tuning = turn.state, turn.state.tuning
+    st.rerun()
+
+
 def ask_unsure(state: AgentState) -> None:
     """확신이 낮은 칸만 물어본다. 답하기 전에는 수업이 있는 것으로 계산한다."""
     unsure = [(key, i, c) for key, t in state.timetables.items() if key not in state.rejected
@@ -362,7 +451,7 @@ def ask_unsure(state: AgentState) -> None:
         else:
             continue
         memory.version += 1
-        recompute()
+        recalculate(state)
         st.rerun()
 
 
@@ -402,7 +491,7 @@ def edit_people(state: AgentState) -> None:
                 state.problems[key] = wrong
             changed = True
     if changed:
-        recompute()
+        recalculate(state)
         st.rerun()
 
 
@@ -427,11 +516,13 @@ def show_result() -> None:
         show_calendar(state)
     elif state.people():
         st.warning("조건에 맞는 시간이 없어요. 위 조건에서 요일이나 시간 범위를 넓혀 보세요.")
+    if state.people():
+        show_talk(state)
     ask_unsure(state)
     if state.people():
         show_heatmap(state)
     edit_people(state)
-    used = PROVIDER if memory.usage.calls else ("저장된 인식 결과" if memory.demo else "사용 안 함")
+    used = "저장된 인식 결과" if memory.demo else PROVIDER if memory.usage.calls else "사용 안 함"
     st.caption(f"처리: {used} · {memory.seconds:.1f}초 · 이미지는 저장하지 않아요.")
 
 

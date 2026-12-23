@@ -6,7 +6,7 @@ import io
 import re
 import threading
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import pandas as pd
 from PIL import Image, ImageOps, UnidentifiedImageError
@@ -14,6 +14,9 @@ from pydantic import BaseModel, Field, ValidationError
 
 from llm import LLM, LLMError
 from scheduler import DAYS, WEEKDAYS, ClassItem, Constraints, Timetable, recommend, to_min
+
+if TYPE_CHECKING:
+    from tuner import Tuning
 
 MAX_IMAGES = 8
 MAX_IMAGE_MB = 5
@@ -94,6 +97,7 @@ class AgentState:
     requests: dict[str, ConstraintRequest] = field(default_factory=dict)  # 이미 해석한 조건 문장
     message: str = ""
     steps: int = 0
+    tuning: Tuning | None = None  # 대화로 바꾼 내용(tuner.Tuning)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def people(self) -> list[Timetable]:
@@ -101,10 +105,13 @@ class AgentState:
 
         너무 길거나 늦은 수업은 확인을 부탁하되, 빈 시간으로 추천하지 않도록 바쁜 시간으로 둔다.
         """
-        return [
-            Timetable(owner=t.owner, classes=[c for c in t.classes if not unreadable(c)])
-            for key, t in self.timetables.items() if key not in self.rejected
-        ]
+        people = []
+        for key, table in self.timetables.items():
+            if key in self.rejected or (self.tuning and key in self.tuning.out):
+                continue
+            classes = [c for c in table.classes if not unreadable(c)]
+            people.append(Timetable(owner=table.owner, classes=self.tuning.classes(key, classes) if self.tuning else classes))
+        return people
 
 
 # --- 이미지 준비 -----------------------------------------------------------
@@ -358,6 +365,13 @@ def _rank(state: AgentState) -> str:
     return "\n".join([*lines, state.note]).strip()
 
 
+def recalculate(state: AgentState) -> None:
+    """이미지를 다시 읽지 않고 추천과 문구만 새로 만든다."""
+    people = state.people()
+    state.slots, state.top, state.note = recommend(people, state.constraints) if people else (None, [], "")
+    state.message = draft_message(state.top, state.tuning.notes(state) if state.tuning else [])
+
+
 def _draft(state: AgentState) -> str:
     if state.top is None:
         raise ValueError("rank_slots를 먼저 부르세요.")
@@ -365,7 +379,7 @@ def _draft(state: AgentState) -> str:
     return "단톡용 문구를 만들었습니다. 이제 끝내세요."
 
 
-def draft_message(top: list[dict]) -> str:
+def draft_message(top: list[dict], notes: list[str] = ()) -> str:
     """시간과 이름은 계산 결과를 그대로 옮긴다. LLM이 바꿔 쓸 여지를 두지 않는다."""
     if not top:
         return ""
@@ -374,7 +388,7 @@ def draft_message(top: list[dict]) -> str:
         f"{n}) {t['day']} {t['start']}~{t['end']} " + (f"⚠️ {', '.join(t['missing'])} 불가" if t["missing"] else "✅ 전원")
         for n, t in enumerate(top, 1)
     ]
-    return "\n".join([title, *lines, "가능한 번호 남겨 주세요!"])
+    return "\n".join([title, *lines, *(f"※ {note}" for note in notes), "가능한 번호 남겨 주세요!"])
 
 
 # --- 스키마와 실행 ---------------------------------------------------------

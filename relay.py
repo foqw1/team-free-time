@@ -65,14 +65,16 @@ class ClaudeRelay(LLM):
                 history.append(f"[부른 도구] {part.function_call.name} {json.dumps(part.function_call.args or {}, ensure_ascii=False)}")
             elif part.function_response:
                 history.append(f"[도구 결과] {part.function_response.name} {json.dumps(part.function_response.response, ensure_ascii=False)}")
+        # 도구마다 스키마를 나누지 않고 인자를 한데 모은다. 이름이 같은 인자는 뜻도 같아야 한다
+        arguments = {name: spec for t in tools for name, spec in t["input_schema"]["properties"].items()}
         schema = {"type": "object", "additionalProperties": False, "required": ["calls"], "properties": {"calls": {
             "type": "array", "description": "이번 응답에서 부를 도구를 실행할 순서대로. 할 일이 없으면 빈 목록", "items": {
                 "type": "object", "additionalProperties": False, "required": ["name"], "properties": {
                     "name": {"type": "string", "enum": [t["name"] for t in tools]},
-                    "image_id": {"type": "string", "description": "이미지 ID를 받는 도구에만"}}}}}}
-        data = self._ask(f"{system}\n\n앱이 실행하는 도구\n{guide}\n\n다음에 부를 도구를 calls에 적는다.", "\n".join(history), schema, "low")
+                    **arguments}}}}}
+        data = self._ask(f"{system}\n\n앱이 실행하는 도구\n{guide}\n\n다음에 부를 도구를 calls에 적는다. 인자는 그 도구에 있는 것만 적는다.", "\n".join(history), schema, "low")
         try:
-            calls = [types.FunctionCall(id=f"call_{n}", name=c["name"], args={k: v for k, v in c.items() if k != "name"})
+            calls = [types.FunctionCall(id=f"call_{n}", name=c["name"], args={k: v for k, v in c.items() if k != "name" and v is not None})
                      for n, c in enumerate(data["calls"])]
         except (KeyError, TypeError) as error:
             raise LLMError("도구 호출 응답을 받지 못했습니다") from error

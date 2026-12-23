@@ -49,6 +49,68 @@ def test_unknown_condition_warns():
     assert not app.exception
 
 
+# --- 대화로 조율하기 ---
+def press(app, label):
+    next(b for b in app.button if b.label == label).click().run()
+    assert not app.exception
+
+
+def top(app):
+    return [f"{t['day']} {t['start']}~{t['end']}" for t in app.session_state.state.top]
+
+
+@pytest.fixture
+def keyless(monkeypatch):
+    import dotenv
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+
+EXAMPLE = "팀원3은 금요일 수업 빠져도 된대. 그리고 저녁은 다들 싫대"
+
+
+def test_saved_talk_works_without_any_key(keyless):
+    app = run_demo()
+    before = top(app)
+    assert not app.chat_input
+    press(app, EXAMPLE)
+    assert top(app)[0] == "수 14:30~16:30" and [m["role"] for m in app.session_state.talk] == ["user", "assistant"]
+    assert "빠지는 것으로 봤어요" in app.session_state.state.message and not app.session_state.usage.calls
+    press(app, "월요일 3시는 왜 안 돼?")  # 예시는 늘 처음 추천에서 시작한다
+    assert top(app) == before and len(app.session_state.talk) == 2
+    press(app, EXAMPLE)
+    press(app, "처음 추천으로 되돌리기")
+    assert top(app) == before and not app.session_state.talk and "※" not in app.session_state.state.message
+
+
+def test_talk_and_screen_conditions_live_together(keyless):
+    app = run_demo()
+    press(app, EXAMPLE)
+    app.text_input[0].set_value("2시간 이상").run()  # 다른 항목만 바꾸면 대화로 바꾼 저녁 제한은 남는다
+    limits = app.session_state.state.constraints
+    assert (limits.min_minutes, limits.latest_end) == (120, "18:00")
+    app.sidebar.slider[0].set_value((9, 22)).run()  # 같은 항목을 화면에서 바꾸면 화면을 따른다
+    assert app.session_state.state.constraints.latest_end == "22:00" and app.session_state.state.tuning.skipped
+
+
+def test_live_talk_and_failure(keyless, monkeypatch):
+    from google.genai import types
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    plan = [[("change_condition", {"latest_end": "18:00"}), ("find_times", {})], [("reply", {"text": "바꿨어요."})]]
+
+    def chat(self, system, contents, tools):
+        if not plan:
+            raise LLMError("한도에 걸렸습니다")
+        return types.Content(role="model", parts=[types.Part(function_call=types.FunctionCall(name=n, args=a)) for n, a in plan.pop(0)])
+    monkeypatch.setattr(llm.LLM, "chat", chat)
+    app = run_demo()
+    app.chat_input[0].set_value("저녁은 싫대").run()
+    assert not app.exception and top(app)[0] == "수 14:30~16:30" and app.session_state.talk[-1]["text"] == "바꿨어요."
+    app.chat_input[0].set_value("또 바꿔 줘").run()
+    assert not app.exception and any("바뀌지 않았어요" in e.value for e in app.error)
+    assert top(app)[0] == "수 14:30~16:30" and len(app.session_state.talk) == 2
+
+
 # --- 업로드 흐름(가짜 LLM) ---
 def picture(shade):
     out = io.BytesIO()
@@ -152,13 +214,14 @@ def test_privacy_warning_is_right_above_the_uploader(reader):
     assert kind == "warning" and all(word in text for word in ("이름·학번", "가상 시간표", "제품 개선", "사람이 볼 수"))
 
 
-def test_usage_shows_requests_and_tokens_instead_of_money(reader):
+def test_usage_shows_requests_tokens_and_no_made_up_price(reader):
     app = upload(fresh(), 1)
     app.session_state.usage.sent()
     app.session_state.usage.add("gemini-3.8-flash", 1200, 30)
     app.run()
     shown = " ".join(m.value for m in app.sidebar.markdown)
-    assert "Gemini 요청: 1회" in shown and "입력 1,200 / 출력 30" in shown and "$" not in shown and "원" not in shown
+    assert "Gemini 요청: 1회" in shown and "입력 1,200 / 출력 30" in shown and "$" not in shown
+    assert "예상 비용: 0원 (무료 등급 기준)" in shown
 
 
 def test_wait_is_announced_when_images_do_not_fit_in_a_minute(reader):
@@ -207,3 +270,19 @@ def test_retry_after_daily_limit_reads_only_the_rest(monkeypatch):
     next(b for b in app.button if "다시 시도" in b.label).click().run()
     assert not app.exception and len(reads) == 2 and first not in reads
     assert len(app.session_state.state.people()) == 3
+
+
+def test_talk_survives_a_late_capture_but_not_a_new_team(reader, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test")
+    app = upload(fresh(), 10, 20)
+    state = app.session_state.state
+    first_person = next(iter(state.images))
+    state.tuning.busy.append((first_person, "화", "09:00", "21:00"))
+    state.tuning.limits["latest_end"] = "18:00"
+    app.session_state.tuning = state.tuning
+    upload(app, 10, 20, 30)
+    late = app.session_state.state
+    assert len(late.people()) == 3 and late.constraints.latest_end == "18:00" and late.tuning.busy
+    assert all(not (t["day"] == "화" and not t["missing"]) for t in late.top)
+    upload(app, 40, 50)
+    assert not app.session_state.state.tuning and app.session_state.state.constraints.latest_end == "21:00"
